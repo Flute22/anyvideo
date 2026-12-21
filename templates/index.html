@@ -632,6 +632,27 @@
 
         <!-- Main card -->
         <div class="card">
+            <div class="options-bar" style="padding: 1rem 1.25rem; border-bottom: 1px solid var(--border); display: flex; gap: 1rem; align-items: center; justify-content: space-between; flex-wrap: wrap;">
+                <div style="display: flex; align-items: center; gap: 0.5rem;">
+                    <label style="font-size: 0.8125rem; color: var(--text-muted); font-weight: 500;">Quality:</label>
+                    <select id="download-quality" style="background: var(--bg-elevated); border: 1px solid var(--border); color: var(--text); padding: 0.4rem 0.6rem; border-radius: 6px; font-size: 0.8125rem; outline: none; cursor: pointer;">
+                        <option value="Best Available">Best Available</option>
+                        <option value="4K (2160p)">4K (2160p)</option>
+                        <option value="1440p (2K)">1440p (2K)</option>
+                        <option value="1080p (Full HD)">1080p (Full HD)</option>
+                        <option value="720p (HD)">720p (HD)</option>
+                        <option value="480p">480p</option>
+                        <option value="360p">360p</option>
+                        <option value="Audio Only (MP3)">Audio Only (MP3)</option>
+                        <option value="Audio Only (M4A)">Audio Only (M4A)</option>
+                    </select>
+                </div>
+                <div style="display: flex; align-items: center; gap: 0.5rem;">
+                    <input type="checkbox" id="download-subtitles" style="width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer;">
+                    <label for="download-subtitles" style="font-size: 0.8125rem; color: var(--text-muted); font-weight: 500; cursor: pointer;">Download Subtitles</label>
+                </div>
+            </div>
+
             <div class="tabs">
                 <button class="tab-btn active" data-tab="single">Single Download</button>
                 <button class="tab-btn" data-tab="bulk">Bulk Download</button>
@@ -852,10 +873,13 @@
             startProgress();
 
             try {
+                const quality = document.getElementById('download-quality').value;
+                const subtitles = document.getElementById('download-subtitles').checked;
+
                 const res = await fetch('/download', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ url })
+                    body: JSON.stringify({ url, quality, subtitles })
                 });
                 if (!res.ok) throw new Error(`HTTP Error ${res.status}: ${res.statusText}`);
                 const data = await res.json();
@@ -867,7 +891,8 @@
                     showStatus(statusDiv, msg, 'success');
                     toast('Download complete!', 'success');
                     input.value = '';
-                    document.getElementById('detected-platform').classList.remove('visible');
+                    const dp = document.getElementById('detected-platform');
+                    if (dp) dp.classList.remove('visible');
                 } else {
                     finishProgress(false);
                     showStatus(statusDiv, data.message, 'error');
@@ -910,10 +935,13 @@
             statusDiv.innerHTML = '';
 
             try {
+                const quality = document.getElementById('download-quality').value;
+                const subtitles = document.getElementById('download-subtitles').checked;
+
                 const res = await fetch('/bulk-download', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ urls })
+                    body: JSON.stringify({ urls, quality, subtitles })
                 });
                 if (!res.ok) throw new Error(`HTTP Error ${res.status}: ${res.statusText}`);
                 const data = await res.json();

@@ -2,8 +2,9 @@ from flask import Flask, request, render_template, jsonify, send_file, send_from
 from flask_cors import CORS
 import os
 import tempfile
-import requests
 import re
+import secrets
+import logging
 from datetime import datetime
 import yt_dlp
 import instaloader
@@ -12,10 +13,15 @@ import zipfile
 import shutil
 import queue
 import json
+import platform
+import sys
+
+logging.basicConfig(level=os.environ.get('LOG_LEVEL', 'INFO'))
+logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
-CORS(app, resources={r"/*": {"origins": "*"}})
-app.config['SECRET_KEY'] = 'your-secret-key-here-change-this'
+CORS(app, resources={r"/*": {"origins": os.environ.get('ALLOWED_ORIGINS', '*')}})
+app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY') or secrets.token_hex(32)
 
 # Global dictionary to hold progress queues for each client
 progress_queues = {}
@@ -51,34 +57,43 @@ if ENV_COOKIES:
         
         with open(SERVER_COOKIES_PATH, 'w', encoding='utf-8') as f:
             f.write(cookie_text)
-        
-        # Debug: verify the file was written correctly
+
         with open(SERVER_COOKIES_PATH, 'r', encoding='utf-8') as f:
-            lines = f.readlines()
-        print(f"Loaded YouTube cookies from environment variable.")
-        print(f"  Cookie file: {SERVER_COOKIES_PATH}")
-        print(f"  Total lines: {len(lines)}")
-        print(f"  First line: {lines[0].strip()[:60] if lines else 'EMPTY'}")
-        print(f"  Has tabs: {any(chr(9) in line for line in lines)}")
-        print(f"  Non-comment lines: {sum(1 for l in lines if l.strip() and not l.startswith('#'))}")
+            non_comment_lines = sum(1 for l in f if l.strip() and not l.startswith('#'))
+        logger.info(f"Loaded YouTube cookies from environment variable ({non_comment_lines} entries)")
     except Exception as e:
-        print(f"Failed to write environment cookies: {e}")
+        logger.error(f"Failed to write environment cookies: {e}")
 
 # Optional Proxy
 PROXY_URL = os.environ.get('PROXY_URL', '')
 
-# Path to ffmpeg for merging video+audio
-FFMPEG_PATH = shutil.which('ffmpeg')
-if not FFMPEG_PATH:
-    FFMPEG_PATH = os.path.expanduser('~/AppData/Local/Microsoft/WinGet/Links')
+# ─── Locate an actual ffmpeg executable ──────────────────────────────────────
+def _find_ffmpeg():
+    executable = 'ffmpeg.exe' if platform.system() == 'Windows' else 'ffmpeg'
+    candidates = [
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), executable),
+        os.path.join(os.getcwd(), executable),
+        os.path.join(os.path.expanduser('~'), '.anyvideo', executable),
+        shutil.which('ffmpeg'),
+    ]
+    if platform.system() == 'Windows':
+        candidates.extend([
+            os.path.expanduser(f'~/AppData/Local/Microsoft/WinGet/Links/{executable}'),
+            os.path.expanduser(f'~/AppData/Local/Programs/ffmpeg/bin/{executable}'),
+            r'C:\ffmpeg\bin\ffmpeg.exe',
+            r'C:\Program Files\ffmpeg\bin\ffmpeg.exe',
+        ])
+    elif platform.system() == 'Darwin':
+        candidates.extend(['/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg'])
+
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate):
+            return os.path.abspath(candidate)
+    return None
+
+FFMPEG_PATH = _find_ffmpeg()
 
 class UniversalDownloader:
-    def __init__(self):
-        self.session = requests.Session()
-        self.session.headers.update({
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-        })
-        
     def detect_platform(self, url):
         """Detect the platform from URL"""
         url = url.lower()
@@ -157,6 +172,16 @@ class UniversalDownloader:
             'bestvideo+bestaudio/best',
             'best',
         ],
+        '4K (2160p)': [
+            'bestvideo[height<=2160]+bestaudio/best[height<=2160]/best',
+            'bestvideo+bestaudio/best',
+            'best',
+        ],
+        '1440p (2K)': [
+            'bestvideo[height<=1440]+bestaudio/best[height<=1440]/best',
+            'bestvideo+bestaudio/best',
+            'best',
+        ],
         '1080p (Full HD)': [
             'bestvideo[height<=1080][vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[height<=1080][vcodec^=avc1]+bestaudio/bestvideo[height<=1080]+bestaudio[acodec^=mp4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]/best',
             'bestvideo[height<=1080]+bestaudio/best[height<=1080]/best',
@@ -172,6 +197,18 @@ class UniversalDownloader:
             'bestvideo[height<=480]+bestaudio/best[height<=480]/best',
             'best',
         ],
+        '360p': [
+            'bestvideo[height<=360]+bestaudio/best[height<=360]/best',
+            'best',
+        ],
+        'Audio Only (MP3)': [
+            'bestaudio/best',
+            'best',
+        ],
+        'Audio Only (M4A)': [
+            'bestaudio[ext=m4a]/bestaudio/best',
+            'best',
+        ],
     }
 
     def _youtube_subtitle_opts(self):
@@ -179,7 +216,7 @@ class UniversalDownloader:
         return {
             'writesubtitles': True,
             'writeautomaticsub': True,
-            'subtitleslangs': ['en', 'en-US', 'hi', 'all'],
+            'subtitleslangs': ['en', 'en-US', 'en-GB', 'hi', 'es', 'fr', 'de', 'ja', 'all'],
             'subtitlesformat': 'srt/best',
             'postprocessors': [
                 {'key': 'FFmpegSubtitlesConvertor', 'format': 'srt'}
@@ -198,9 +235,12 @@ class UniversalDownloader:
     
     def download_youtube_content(self, url, path, client_id=None, cookies_path=None,
                                  quality='Best Available', subtitles=False):
-        """Download YouTube videos, shorts, playlists"""
+        """Download YouTube videos, shorts, playlists, or extract audio"""
         import time
         
+        is_audio = 'Audio Only' in quality
+        audio_codec = 'mp3' if 'MP3' in quality else 'm4a'
+
         # Format strings to try in order of preference (fallback chain)
         format_attempts = self._QUALITY_FORMATS.get(
             quality, self._QUALITY_FORMATS['Best Available']
@@ -218,7 +258,6 @@ class UniversalDownloader:
                 ydl_opts = {
                     'outtmpl': os.path.join(path, '%(uploader)s - %(title)s.%(ext)s'),
                     'format': fmt,
-                    'merge_output_format': 'mp4',
                     'ffmpeg_location': FFMPEG_PATH,
                     'ignoreerrors': True,
                     'retries': 10,
@@ -252,12 +291,21 @@ class UniversalDownloader:
                     'downloader_args': {
                         'ffmpeg_i': ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5']
                     },
-                    # Convert audio to AAC for player compatibility (e.g. Films & TV)
-                    'postprocessor_args': {
-                        'ffmpeg': ['-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k']
-                    },
                 }
-                if subtitles:
+
+                if is_audio:
+                    ydl_opts['postprocessors'] = [{
+                        'key': 'FFmpegExtractAudio',
+                        'preferredcodec': audio_codec,
+                        'preferredquality': '320',
+                    }]
+                else:
+                    ydl_opts['merge_output_format'] = 'mp4'
+                    ydl_opts['postprocessor_args'] = {
+                        'ffmpeg': ['-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k']
+                    }
+
+                if subtitles and not is_audio:
                     ydl_opts.update(self._youtube_subtitle_opts())
                 if cookies_path:
                     ydl_opts['cookiefile'] = cookies_path
@@ -272,8 +320,7 @@ class UniversalDownloader:
                     info = ydl.extract_info(url, download=True)
                     
                     if info is None:
-                        last_error = 'Could not extract video info. The video may be private, age-restricted, or unavailable.'
-                        continue  # Try next format
+                        raise yt_dlp.utils.DownloadError("Requested format is not available")
                     
                     if 'entries' in info:  # Playlist
                         titles = [entry.get('title', 'Unknown') for entry in info['entries'] if entry]
@@ -297,7 +344,7 @@ class UniversalDownloader:
                         }
             except yt_dlp.utils.DownloadError as e:
                 last_error = str(e)
-                print(f"YouTube attempt {attempt_idx + 1} failed (format='{fmt}'): {last_error}")
+                logger.warning(f"YouTube attempt {attempt_idx + 1} failed (format='{fmt}'): {last_error}")
                 # If it's a format error, try next format; otherwise break
                 if 'Requested format' in last_error or 'No video formats' in last_error or 'Only images' in last_error:
                     continue
@@ -305,7 +352,7 @@ class UniversalDownloader:
                     break
             except Exception as e:
                 last_error = str(e)
-                print(f"YouTube attempt {attempt_idx + 1} unexpected error: {last_error}")
+                logger.warning(f"YouTube attempt {attempt_idx + 1} unexpected error: {last_error}")
                 break
         
         return {'status': 'error', 'message': f'YouTube error: {last_error}'}
@@ -372,15 +419,17 @@ class UniversalDownloader:
                     self._push_status(client_id, f"Downloading post {count+1}/10...")
                     loader.download_post(post, target=username)
                     count += 1
-                
+                    
                 return {
                     'status': 'success',
-                    'message': f'Downloaded {count} recent posts from {username}',
+                    'message': f'Downloaded {count} recent posts for {username}',
                     'type': 'profile'
                 }
                 
         except Exception as e:
-            return {'status': 'error', 'message': f'Instagram error: {str(e)}'}
+            self._push_status(client_id, f"Instaloader failed, trying fallback: {str(e)}")
+            # Fallback to generic yt-dlp download if instaloader fails
+            return self.download_generic_content(url, path, client_id)
     
     def download_tiktok_content(self, url, path, client_id=None, cookies_path=None):
         """Download TikTok videos"""
@@ -574,6 +623,13 @@ class UniversalDownloader:
 # Initialize downloader
 downloader = UniversalDownloader()
 
+MAX_BULK_URLS = int(os.environ.get('MAX_BULK_URLS', 25))
+
+
+def is_valid_url(url):
+    """Restrict to http(s) URLs to avoid feeding local paths / other schemes to yt-dlp."""
+    return bool(re.match(r'^https?://', url, re.IGNORECASE))
+
 @app.route('/')
 def index():
     """Main page - serves the website landing page with working downloader"""
@@ -616,7 +672,7 @@ def stream_progress():
             # Keep-alive or timeout
             pass
         except Exception as e:
-            print(f"SSE Error: {e}")
+            logger.error(f"SSE Error: {e}")
         finally:
             if client_id in progress_queues:
                 del progress_queues[client_id]
@@ -635,10 +691,11 @@ def download():
         
         if not url:
             return jsonify({'status': 'error', 'message': 'URL is required'})
-            
+        if not is_valid_url(url):
+            return jsonify({'status': 'error', 'message': 'Only http/https URLs are supported'})
+
         cookies_path = SERVER_COOKIES_PATH if os.path.exists(SERVER_COOKIES_PATH) else None
-        print(f"Debug: Using cookies_path = {cookies_path}")
-        
+
         # Detect platform automatically
         platform = downloader.detect_platform(url)
         
@@ -670,26 +727,34 @@ def bulk_download():
         
         if not urls:
             return jsonify({'status': 'error', 'message': 'URLs list is required'})
-            
+        if len(urls) > MAX_BULK_URLS:
+            return jsonify({'status': 'error', 'message': f'Too many URLs; max {MAX_BULK_URLS} per request'})
+
         cookies_path = SERVER_COOKIES_PATH if os.path.exists(SERVER_COOKIES_PATH) else None
-        
+
         results = []
         for i, url in enumerate(urls):
-            if url.strip():
-                if client_id and client_id in progress_queues:
-                    progress_queues[client_id].put({
-                        'status': 'downloading',
-                        'percent': '...',
-                        'speed': f'File {i+1} of {len(urls)}',
-                        'eta': '...'
-                    })
-                
-                result = downloader.download_content(
-                    url.strip(), client_id=client_id, cookies_path=cookies_path,
-                    quality=quality, subtitles=subtitles
-                )
-                result['url'] = url
-                results.append(result)
+            url = url.strip()
+            if not url:
+                continue
+            if not is_valid_url(url):
+                results.append({'status': 'error', 'message': 'Only http/https URLs are supported', 'url': url})
+                continue
+
+            if client_id and client_id in progress_queues:
+                progress_queues[client_id].put({
+                    'status': 'downloading',
+                    'percent': '...',
+                    'speed': f'File {i+1} of {len(urls)}',
+                    'eta': '...'
+                })
+
+            result = downloader.download_content(
+                url, client_id=client_id, cookies_path=cookies_path,
+                quality=quality, subtitles=subtitles
+            )
+            result['url'] = url
+            results.append(result)
         
         if client_id and client_id in progress_queues:
             progress_queues[client_id].put(None)
@@ -826,4 +891,5 @@ if __name__ == '__main__':
     print("  Website (with downloader): http://localhost:5000")
     print("  Full App UI:               http://localhost:5000/app")
     print("=" * 60)
-    app.run(debug=True, host='0.0.0.0', port=5000)
+    debug_mode = os.environ.get('FLASK_DEBUG', '').lower() in ('1', 'true', 'yes')
+    app.run(debug=debug_mode, host='0.0.0.0', port=int(os.environ.get('PORT', 5000)))

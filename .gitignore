@@ -137,4 +137,30 @@ dmypy.json
 # Cython debug symbols
 cython_debug/
 
-# End of https://mrkandreev.name/snippets/gitignore-generator/#Python
+# Tool binaries & IDE
+.tools/
+.claude/
+
+# Downloaded Media & temp files
+*.mp4
+*.mkv
+*.webm
+*.mp3
+*.m4a
+*.wav
+*.srt
+# Never commit: builds, tools, big binaries, secrets
+dist/
+build/
+.venv/
+.tools/
+*.exe
+ffmpeg*
+ffprobe*
+downloads/
+.env
+.env.*
+*.key
+*.pem
+*token*
+*cookies*

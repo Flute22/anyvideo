@@ -2,7 +2,7 @@ Flask>=3.0.0
 flask-cors>=4.0.0
 gunicorn>=21.2.0
 customtkinter>=5.2.0
-yt-dlp @ git+https://github.com/yt-dlp/yt-dlp.git
+yt-dlp>=2023.12.30
 instaloader>=4.10
 requests>=2.31.0
 Pillow>=10.0.0
